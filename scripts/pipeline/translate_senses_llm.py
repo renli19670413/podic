@@ -41,10 +41,10 @@ def llama_call(model: str, system: str, user: str, max_tokens: int) -> str:
     """本机 llama.cpp（OpenAI 兼容 /v1/chat/completions）兜底调用。
     qwen3 系模板可能输出 <think>…</think>，剥离后返回"""
     base = os.environ.get("LLAMA_BASE_URL", "http://127.0.0.1:18080").rstrip("/")
-    body = {"model": model, "max_tokens": max_tokens, "temperature": 0,
+    body = {"model": model, **common.chat_options(base, model, max_tokens),
             "chat_template_kwargs": {"enable_thinking": False},
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
-    req = urllib.request.Request(f"{base}/v1/chat/completions", json.dumps(body).encode(),
+    req = urllib.request.Request(common.llm_url(base, "/chat/completions"), json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=600) as resp:
         data = json.load(resp)
@@ -61,7 +61,7 @@ def api_call(model: str, system: str, user: str, max_tokens: int) -> str:
     body = {"model": model, "max_tokens": max_tokens, "temperature": 0,
             "thinking": {"type": "disabled"}, "system": system,
             "messages": [{"role": "user", "content": user}]}
-    req = urllib.request.Request(f"{base}/v1/messages", json.dumps(body).encode(), headers)
+    req = urllib.request.Request(common.llm_url(base, "/messages"), json.dumps(body).encode(), headers)
     try:
         with urllib.request.urlopen(req, timeout=300) as resp:
             data = json.load(resp)

@@ -54,15 +54,15 @@ def api_call(protocol: str, model: str, system: str, user: str, max_tokens: int,
         body = {"model": model, "max_tokens": max_tokens, "temperature": 0,
                 "thinking": {"type": "disabled"}, "system": system,
                 "messages": [{"role": "user", "content": user}]}
-        url = f"{base}/v1/messages"
+        url = common.llm_url(base, "/messages")
     else:  # openai 兼容
         base = (base_url or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")).rstrip("/")
         key = api_key or os.environ.get("OPENAI_API_KEY", "")
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
-        body = {"model": model, "max_tokens": max_tokens, "temperature": 0,
+        body = {"model": model, **common.chat_options(base, model, max_tokens),
                 "messages": [{"role": "system", "content": system},
                              {"role": "user", "content": user}]}
-        url = f"{base}/chat/completions"
+        url = common.llm_url(base, "/chat/completions")
 
     req = urllib.request.Request(url, json.dumps(body).encode(), headers)
     try:
@@ -71,7 +71,10 @@ def api_call(protocol: str, model: str, system: str, user: str, max_tokens: int,
     except urllib.error.HTTPError as e:
         detail = ""
         try:
-            detail = e.read().decode("utf-8", "replace")[:300]
+            detail = e.read().decode("utf-8", "replace")
+            if key:
+                detail = detail.replace(key, "[已隐藏]")
+            detail = detail[:300]
         except Exception:
             pass
         # 4xx 非限流 = 服务端明确拒绝（内容审查/参数非法），重试无用 → 兜底

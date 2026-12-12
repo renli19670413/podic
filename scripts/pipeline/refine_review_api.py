@@ -46,7 +46,7 @@ def call_api(batch, with_thinking=True):
     if with_thinking:
         body["thinking"] = {"type": "disabled"}
     req = urllib.request.Request(
-        os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com").rstrip("/") + "/v1/messages",
+        common.llm_url(os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com"), "/messages"),
         json.dumps(body, ensure_ascii=False).encode("utf-8"),
         {"Content-Type": "application/json",
          "x-api-key": os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN", ""),

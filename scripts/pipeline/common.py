@@ -11,7 +11,35 @@ import json
 import sys
 import unicodedata
 import urllib.request
+import re
+from urllib.parse import urlsplit, urlunsplit
 from pathlib import Path
+
+def llm_url(base: str, suffix: str) -> str:
+    """保留网关前缀、版本号和查询串，完整端点不再拼接。"""
+    url = urlsplit(base.strip())
+    path = url.path.rstrip("/")
+    complete = path.endswith(suffix)
+    path = path.removesuffix(suffix).rstrip("/")
+    path = re.sub(r"(?:/v1){2,}$", "/v1", path)
+    if not complete and not re.search(r"/v[0-9]", path):
+        path += "/v1"
+    return urlunsplit((url.scheme, url.netloc, path + suffix, url.query, ""))
+
+
+def chat_options(base: str, model: str, limit: int | None) -> dict:
+    """与 App 的 Chat Completions 参数一致，模型名允许带 openai/ 前缀。"""
+    host = urlsplit(base.strip()).hostname
+    name = model.strip().lower().removeprefix("openai/")
+    reasoning = host not in ("api.deepseek.com", "open.bigmodel.cn", "api.z.ai") and re.match(
+        r"^(?:gpt-[56]|o[134])(?:[-.]|$)", name)
+    opts = {}
+    if limit and limit > 0:
+        opts["max_completion_tokens" if reasoning else "max_tokens"] = limit
+    if not reasoning and not (host == "api.deepseek.com" and name == "deepseek-reasoner"):
+        opts["temperature"] = 0
+    return opts
+
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 RAW = ROOT / "data" / "raw"

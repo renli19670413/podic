@@ -40,7 +40,7 @@ def api_call(base_url: str, key: str, model: str, system: str, user: str, use_be
     else:
         headers["x-api-key"] = key
     req = urllib.request.Request(
-        f"{base_url.rstrip('/')}/v1/messages", json.dumps(body).encode(), headers
+        common.llm_url(base_url, "/messages"), json.dumps(body).encode(), headers
     )
     with urllib.request.urlopen(req, timeout=300) as resp:
         data = json.load(resp)

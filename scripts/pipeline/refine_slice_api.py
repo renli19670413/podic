@@ -32,7 +32,7 @@ def call_api(batch: list[dict]) -> tuple[list[dict], float]:
             "thinking": {"type": "disabled"}, "system": SYSTEM,
             "messages": [{"role": "user", "content": f"输入：{json.dumps(batch, ensure_ascii=False)}"}]}
     req = urllib.request.Request(
-        os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com").rstrip("/") + "/v1/messages",
+        common.llm_url(os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com"), "/messages"),
         json.dumps(body).encode(),
         {"Content-Type": "application/json",
          "x-api-key": os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN", ""),
