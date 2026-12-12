@@ -18,8 +18,8 @@ pub struct ProviderConfig {
     /// 模型展示名称（real model name -> 显示别名），缺省用原名
     #[serde(default)]
     pub labels: std::collections::BTreeMap<String, String>,
-    /// 输出额度覆盖（None = 按任务内置值；思考模型的思考也吃额度，需要时调高）
-    #[serde(default)]
+    /// 输出额度留空时由服务端决定，Anthropic 必填时用任务默认值
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
     /// 思考强度：auto（默认，不干预）| off（尽力关闭思考：省额度、更快）
     #[serde(default)]
