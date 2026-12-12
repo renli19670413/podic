@@ -203,11 +203,13 @@ class MainActivity : Activity() {
                     android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.ime()
                 ).bottom
                 v.setPadding(0, top, 0, bottom)
+                android.view.WindowInsets.CONSUMED
             } else {
                 @Suppress("DEPRECATION")
                 v.setPadding(0, insets.systemWindowInsetTop, 0, insets.systemWindowInsetBottom)
+                @Suppress("DEPRECATION")
+                insets.consumeSystemWindowInsets()
             }
-            android.view.WindowInsets.CONSUMED
         }
 
         Thread {

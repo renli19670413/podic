@@ -10,7 +10,13 @@ import java.io.File
 object AssetsInstaller {
     fun install(ctx: Context, dataDir: File) {
         val code = try {
-            ctx.packageManager.getPackageInfo(ctx.packageName, 0).longVersionCode.toInt()
+            val info = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                info.longVersionCode.toInt()
+            } else {
+                @Suppress("DEPRECATION")
+                info.versionCode
+            }
         } catch (_: Exception) {
             0
         }
