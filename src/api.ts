@@ -180,7 +180,7 @@ export interface ProviderView {
   models: string[];
   active_model: string;
   labels?: Record<string, string>;
-  /** 输出额度覆盖（思考模型可调高；空 = 按任务内置值） */
+  /** 输出额度覆盖（思考模型可调高；空 = 服务商默认，Anthropic 用任务默认值） */
   max_tokens?: number | null;
   /** 思考强度：空/auto = 不干预；off = 尽力关闭思考（省额度、更快） */
   thinking?: string;
@@ -237,7 +237,7 @@ export const testProvider = (
   provider_id: string,
   model?: string,
   /** 表单草稿：测试用当前输入值，不必先保存（key 掩码/空时后端用已存的） */
-  draft?: { protocol?: string; base_url?: string; api_key?: string },
+  draft?: { protocol?: string; base_url?: string; api_key?: string; max_tokens?: number; thinking?: string },
 ) =>
   api<{ ok: boolean; latency_ms?: number; error?: string }>("/settings/test-provider", {
     method: "POST",
