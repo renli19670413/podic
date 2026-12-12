@@ -2,6 +2,7 @@
 //! 文本增量只取 content_block_delta 的 text_delta；message_stop 结束（无 [DONE]）。
 
 use super::sse::SseParser;
+use super::wire;
 use super::{ChatRequest, StreamOutcome, Usage};
 use crate::error::Error;
 use crate::settings::ProviderConfig;
@@ -12,49 +13,35 @@ use std::sync::Arc;
 
 pub struct AnthropicClient {
     http: reqwest::Client,
-    url: String,
+    url: reqwest::Url,
     api_key: String,
-    use_bearer: bool,
+    disable_thinking: bool,
 }
 
 impl AnthropicClient {
     pub fn new(cfg: &ProviderConfig) -> Result<Self> {
-        let base = if cfg.base_url.is_empty() {
-            "https://api.anthropic.com".to_string()
-        } else {
-            cfg.base_url.trim_end_matches('/').to_string()
-        };
-        // base 已带版本段（MiniMax 的 …/anthropic/v1）直接接 /messages；
-        // 裸域名（api.anthropic.com）补 /v1/messages
-        let url = if base
-            .rsplit('/')
-            .next()
-            .is_some_and(|seg| seg.len() > 1 && seg.starts_with('v') && seg[1..].starts_with(|c: char| c.is_ascii_digit()))
-        {
-            format!("{base}/messages")
-        } else {
-            format!("{base}/v1/messages")
-        };
+        let url = wire::url(&cfg.base_url, "https://api.anthropic.com", "/messages")?;
         Ok(Self {
             http: reqwest::Client::new(),
             url,
             api_key: cfg.api_key.clone(),
-            use_bearer: false,
+            disable_thinking: cfg.thinking == "off",
         })
     }
 
-    async fn post(&self, body: &Value) -> Result<reqwest::Response> {
+    async fn post(&self, body: &Value, use_bearer: bool) -> Result<reqwest::Response> {
+        wire::log_request("Anthropic", body);
         let mut req = self
             .http
-            .post(&self.url)
+            .post(self.url.clone())
             .header("anthropic-version", "2023-06-01")
             .json(body);
-        req = if self.use_bearer {
+        req = if use_bearer {
             req.header("Authorization", format!("Bearer {}", self.api_key))
         } else {
             req.header("x-api-key", &self.api_key)
         };
-        Ok(req.send().await?)
+        Ok(req.send().await.map_err(reqwest::Error::without_url)?)
     }
 
     pub async fn stream(
@@ -67,9 +54,13 @@ impl AnthropicClient {
         for m in &req.messages {
             messages.push(json!({"role": m.role, "content": m.content}));
         }
+        let limit = req
+            .max_tokens
+            .filter(|n| *n > 0)
+            .ok_or_else(|| Error::Other("Anthropic Messages 需要正数输出额度".into()))?;
         let mut body = json!({
             "model": req.model,
-            "max_tokens": req.max_tokens,
+            "max_tokens": limit,
             "stream": true,
             "messages": messages,
         });
@@ -79,50 +70,34 @@ impl AnthropicClient {
         if req.temperature != 1.0 {
             body["temperature"] = json!(req.temperature);
         }
-        // 词典场景不需要思考过程；不支持该字段的 API 会在 400 时降级重试
-        body["thinking"] = json!({"type": "disabled"});
+        if self.disable_thinking {
+            body["thinking"] = json!({"type": "disabled"});
+        }
 
-        let mut resp = self.post(&body).await?;
-        // 不认 thinking 字段的 API：去掉后重试一次
-        if resp.status() == reqwest::StatusCode::BAD_REQUEST {
-            let err_text = resp.text().await.unwrap_or_default();
-            if err_text.contains("thinking") {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.remove("thinking");
-                }
-                resp = self.post(&body).await?;
-                if !resp.status().is_success() {
-                    let status = resp.status();
-                    let t = resp.text().await.unwrap_or_default();
-                    return Err(Error::Other(format!("Anthropic API [{status}]: {err_text} | retry: {t}")));
-                }
-            } else {
-                return Err(Error::Other(format!("Anthropic API [400]: {err_text}")));
+        let mut use_bearer = false;
+        let resp = loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err(Error::Other("已取消".into()));
             }
-        }
-        // 部分网关用 Bearer 鉴权：401/403 时自动降级重试一次
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
-            || resp.status() == reqwest::StatusCode::FORBIDDEN
-        {
-            let text = resp.text().await.unwrap_or_default();
-            let mut retry = Self {
-                http: self.http.clone(),
-                url: self.url.clone(),
-                api_key: self.api_key.clone(),
-                use_bearer: !self.use_bearer,
-            };
-            let r2 = retry.post(&body).await?;
-            if !r2.status().is_success() {
-                let status = r2.status();
-                let t2 = r2.text().await.unwrap_or_default();
-                return Err(Error::Other(format!("Anthropic API [{status}]: {text} | retry: {t2}")));
-            }
-            resp = r2;
-        } else if !resp.status().is_success() {
+            let resp = self.post(&body, use_bearer).await?;
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(Error::Other(format!("Anthropic API [{status}]: {text}")));
-        }
+            if status.is_success() {
+                break resp;
+            }
+            let text = wire::error_text("Anthropic", resp, &self.api_key).await;
+            // 部分兼容网关只支持 Bearer，每个请求最多切换一次。
+            if matches!(
+                status,
+                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+            ) && !use_bearer
+            {
+                use_bearer = true;
+                continue;
+            }
+            if status != reqwest::StatusCode::BAD_REQUEST || !wire::adapt(&mut body, &text, false) {
+                return Err(Error::Other(format!("Anthropic API [{status}]: {text}")));
+            }
+        };
 
         let mut outcome = StreamOutcome::default();
         let mut parser = SseParser::default();
@@ -146,7 +121,12 @@ impl AnthropicClient {
     }
 
     /// 返回 true = 流已结束（收到 message_stop）
-    fn handle_event(&self, ev: &super::sse::SseEvent, outcome: &mut StreamOutcome, on_delta: &mut impl FnMut(&str)) -> bool {
+    fn handle_event(
+        &self,
+        ev: &super::sse::SseEvent,
+        outcome: &mut StreamOutcome,
+        on_delta: &mut impl FnMut(&str),
+    ) -> bool {
         let Ok(v) = serde_json::from_str::<Value>(&ev.data) else {
             return false;
         };

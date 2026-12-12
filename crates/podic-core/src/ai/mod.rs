@@ -2,6 +2,8 @@
 //! 仅两种协议，用 enum dispatch 避免 dyn Trait / async_trait。
 
 pub mod anthropic;
+mod compat;
+mod wire;
 pub mod openai;
 pub mod prompt;
 pub mod sse;
@@ -24,7 +26,7 @@ pub struct ChatRequest {
     pub model: String,
     pub system: Option<String>,
     pub messages: Vec<Msg>,
-    pub max_tokens: u32,
+    pub max_tokens: Option<u32>,
     pub temperature: f32,
 }
 
