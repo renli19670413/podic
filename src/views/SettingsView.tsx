@@ -36,7 +36,7 @@ interface Draft {
   api_key: string;
   models: ModelRow[]; // 逐行列表输入
   active_model: string; // 不在表单展示，保存时同步为列表第一项
-  max_tokens: string; // 输出额度覆盖（空 = 按任务内置值）
+  max_tokens: string; // 输出额度覆盖（空 = 服务商默认，Anthropic 用任务默认值）
   thinking: string; // auto | off
 }
 
@@ -55,6 +55,15 @@ const emptyDraft = (): Draft => ({
   thinking: "auto",
 });
 const firstModel = (d: Draft) => d.models.map((r) => r.name.trim()).filter(Boolean)[0];
+
+function outputLimit(input: string): number | undefined {
+  if (!input.trim()) return undefined;
+  const value = Number(input);
+  if (!Number.isInteger(value) || value < 1 || value > 0xffffffff) {
+    throw new Error("输出额度请填写正整数（最大 4294967295），或留空");
+  }
+  return value;
+}
 
 const inputCls =
   "rounded-xl border border-zinc-200 bg-white px-3 py-2 text-sm outline-none transition-colors focus:border-emerald-400 dark:border-zinc-700 dark:bg-zinc-950 dark:focus:border-emerald-600";
@@ -666,7 +675,7 @@ export default function SettingsView({
   const [leaveAiAsk, setLeaveAiAsk] = useState(false);
   const draftSig = (d: Pick<Draft, "name" | "protocol" | "base_url" | "api_key" | "models" | "max_tokens" | "thinking">) =>
     [
-      d.name, d.protocol, d.base_url,
+      d.name, d.protocol, d.base_url, d.max_tokens, d.thinking || "auto",
       d.api_key === KEY_MASK ? "" : d.api_key,
       d.models.map((m) => `${m.name}|${m.label}`).join(";"),
     ].join("\u00a7");
@@ -741,7 +750,7 @@ export default function SettingsView({
               api_key: d.api_key.includes("•") ? "" : d.api_key,
               models,
               labels,
-              max_tokens: d.max_tokens.trim() ? Number(d.max_tokens.trim()) : null,
+              max_tokens: outputLimit(d.max_tokens),
               thinking: d.thinking || "auto",
               // 表单没有单独的默认模型入口：跟随模型列表第一项
               active_model: models[0] ?? "",
@@ -766,9 +775,12 @@ export default function SettingsView({
       // 测试用表单当前值（草稿直传后端），不再自动保存——保存必须是显式动作，
       // 测试触发的隐式保存曾把用户没确认的半成品状态写进配置
       const model = firstModel(d);
+      if (!model) throw new Error("请先填写模型名称");
       const r = await testProvider(id, model, {
         protocol: d.protocol,
-        base_url: d.base_url,
+        base_url: d.base_url.trim(),
+        max_tokens: outputLimit(d.max_tokens),
+        thinking: d.thinking || "auto",
         // 掩码/空 = 用已存 key 测；重输的 key 直接用
         api_key: d.api_key === KEY_MASK ? "" : d.api_key,
       });
@@ -927,7 +939,7 @@ export default function SettingsView({
                   </div>
 
                   <div>
-                    <p className="mb-1 text-xs text-zinc-400">输出额度（max tokens，空 = 按任务默认）</p>
+                    <p className="mb-1 text-xs text-zinc-400">输出额度（留空使用{d.protocol === "anthropic" ? "任务" : "服务商"}默认值）</p>
                     <input
                       value={d.max_tokens}
                       onChange={(e) => patch(d.id, { max_tokens: e.target.value.replace(/[^0-9]/g, "") })}
@@ -958,7 +970,7 @@ export default function SettingsView({
                       ))}
                     </div>
                     <p className="mt-1 text-[11px] leading-relaxed text-zinc-400">
-                      「关闭」会带 thinking disabled 参数（智谱等支持）；服务不认该参数时自动去掉重试
+                      「关闭」仅对支持的模型生效，其他模型使用默认设置
                     </p>
                   </div>
                   <div>
