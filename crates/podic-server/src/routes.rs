@@ -745,6 +745,12 @@ pub async fn prompts_list(State(state): State<AppState>) -> ApiResult<Json<Value
     Ok(Json(json!({ "tasks": items })))
 }
 
+// Messages 必须有额度，Chat Completions 留空则由服务商决定。
+fn output_limit(provider: &ProviderConfig, default: u32) -> Option<u32> {
+    provider.max_tokens.filter(|n| *n > 0)
+        .or_else(|| (provider.protocol == Protocol::Anthropic).then_some(default))
+}
+
 pub async fn ai_run(
     State(state): State<AppState>,
     Json(req): Json<AiRunReq>,
@@ -789,7 +795,7 @@ pub async fn ai_run(
         system: Some(p.system),
         messages: vec![Msg { role: "user".into(), content: p.user }],
         // Provider 级输出额度覆盖优先（思考模型的思考也吃额度，需要时调高）
-        max_tokens: provider.max_tokens.unwrap_or(p.max_tokens),
+        max_tokens: output_limit(&provider, p.max_tokens),
         temperature: p.temperature,
     };
 
@@ -891,58 +897,77 @@ pub struct TestProviderReq {
     pub provider_id: String,
     #[serde(default)]
     pub model: Option<String>,
-    /// 表单草稿覆盖（测试用当前输入值，不必先保存）：非空时覆盖已存配置。
-    /// api_key 为掩码/空时不覆盖——用已存 key 测
+    /// 只用来测试，不写入配置。
     #[serde(default)]
     pub draft: Option<TestDraft>,
 }
 
 #[derive(Deserialize)]
 pub struct TestDraft {
-    pub protocol: Option<String>,
+    pub protocol: Option<Protocol>,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
+    pub max_tokens: Option<u32>,
+    pub thinking: Option<String>,
+}
+
+fn test_config(req: TestProviderReq, saved: Option<&ProviderConfig>) -> ApiResult<ProviderConfig> {
+    let mut provider = match saved {
+        Some(p) => p.clone(),
+        None => {
+            let protocol = req.draft.as_ref().and_then(|d| d.protocol)
+                .ok_or_else(|| bad_req("找不到 Provider，请先选择协议"))?;
+            ProviderConfig {
+                id: req.provider_id, name: String::new(), protocol,
+                api_key: String::new(), base_url: String::new(), models: vec![],
+                active_model: String::new(), labels: Default::default(),
+                max_tokens: None, thinking: String::new(),
+            }
+        }
+    };
+    if let Some(d) = req.draft {
+        let protocol = d.protocol.unwrap_or(provider.protocol);
+        let base = d.base_url.as_deref().unwrap_or(&provider.base_url).trim().to_owned();
+        let key = d.api_key.unwrap_or_default();
+        if !key.trim().is_empty() && !key.contains('•') {
+            provider.api_key = key.trim().to_owned();
+        } else if !provider.api_key.is_empty()
+            && (protocol != provider.protocol ||
+                base.trim_end_matches('/') != provider.base_url.trim().trim_end_matches('/'))
+        {
+            // 不能把已保存的凭据转发到草稿指定的其他服务。
+            return Err(bad_req("地址或协议已更改，请重新输入 API Key 后测试"));
+        }
+        provider.protocol = protocol;
+        provider.base_url = base;
+        provider.max_tokens = d.max_tokens;
+        if let Some(thinking) = d.thinking {
+            provider.thinking = thinking;
+        }
+    }
+    if let Some(model) = req.model {
+        provider.active_model = model.trim().to_string();
+    }
+    if provider.active_model.is_empty() {
+        return Err(bad_req("请先填写模型名称"));
+    }
+    Ok(provider)
 }
 
 pub async fn test_provider(
     State(state): State<AppState>,
     Json(req): Json<TestProviderReq>,
 ) -> ApiResult<Json<Value>> {
-    let (mut provider, model) = {
+    let provider = {
         let core = lock(&state);
-        let p = core
-            .settings
-            .providers
-            .iter()
-            .find(|p| p.id == req.provider_id)
-            .cloned()
-            .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "找不到 Provider".into()))?;
-        let m = req
-            .model
-            .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| p.active_model.clone());
-        (p, m)
+        let saved = core.settings.providers.iter().find(|p| p.id == req.provider_id);
+        test_config(req, saved)?
     };
-    // 表单草稿优先（未保存的修改也能测）；key 只在明确重输时覆盖（掩码/空=用已存的）
-    if let Some(d) = &req.draft {
-        if let Some(proto) = &d.protocol {
-            // serde 枚举小写字符串解析（"openai"/"anthropic"）
-            if let Ok(p) = serde_json::from_str::<Protocol>(&serde_json::to_string(proto).unwrap_or_default()) {
-                provider.protocol = p;
-            }
-        }
-        if let Some(u) = &d.base_url {
-            if !u.is_empty() { provider.base_url = u.clone(); }
-        }
-        if let Some(k) = &d.api_key {
-            if !k.is_empty() && !k.contains('•') { provider.api_key = k.clone(); }
-        }
-    }
     let chat = ChatRequest {
-        model,
+        model: provider.active_model.clone(),
         system: None,
         messages: vec![Msg { role: "user".into(), content: "ping".into() }],
-        max_tokens: 8,
+        max_tokens: output_limit(&provider, 8),
         temperature: 0.0,
     };
     let start = std::time::Instant::now();
@@ -1022,4 +1047,41 @@ pub async fn save_overlay(
         &req.content,
     )?;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+
+    fn request(draft: Value) -> TestProviderReq {
+        serde_json::from_value(json!({
+            "provider_id": "new", "model": "gpt-6-sol", "draft": draft,
+        })).unwrap()
+    }
+
+    #[test]
+    fn 新建草稿不依赖已保存配置() {
+        let req = request(json!({"protocol": "openai", "base_url": "https://api.openai.com/v1",
+            "max_tokens": 1024, "thinking": "off"}));
+        let p = test_config(req, None).unwrap();
+        assert_eq!(p.active_model, "gpt-6-sol");
+        assert_eq!(p.thinking, "off");
+        assert_eq!(output_limit(&p, 8), Some(1024));
+        assert!(test_config(request(Value::Null), None).is_err());
+    }
+
+    #[test]
+    fn 清空额度和换地址测试不修改原配置() {
+        let saved = test_config(request(json!({"protocol":"openai", "max_tokens":100,
+            "api_key":"test-only", "base_url":"https://provider.example/v1"})), None).unwrap();
+        let draft = test_config(request(json!({"api_key":"••••"})), Some(&saved)).unwrap();
+        assert_eq!(draft.api_key, saved.api_key);
+        assert_eq!(output_limit(&draft, 8), None);
+        assert_eq!(output_limit(&draft, 2400), None);
+        assert_eq!(saved.max_tokens, Some(100));
+        let changed = request(json!({"base_url":"https://other.example"}));
+        assert!(test_config(changed, Some(&saved)).is_err());
+        let other = test_config(request(json!({"protocol":"anthropic"})), None).unwrap();
+        assert_eq!(output_limit(&other, 2400), Some(2400));
+    }
 }
