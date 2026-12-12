@@ -9,6 +9,7 @@ import {
   type AiStreamHandle,
 } from "../api";
 import { useSettings } from "../SettingsContext";
+import { translationFor } from "../lib/aiComplete";
 import type { Entry, Sentence } from "../types";
 import { GENDER_LABELS, POS_LABELS, RULE_LABELS, TAG_LABELS } from "./labels";
 import AiPanel from "./AiPanel";
@@ -49,6 +50,7 @@ function Chips({ tags }: { tags: string[] }) {
 
 function Senses({ entry }: { entry: Entry }) {
   const senses = entry.senses ?? [];
+  const target = translationFor(entry.lang, entry.headword);
   if (senses.length === 0) return <p className="text-sm text-zinc-400">暂无释义</p>;
   return (
     <ol className="space-y-2.5">
@@ -58,8 +60,13 @@ function Senses({ entry }: { entry: Entry }) {
             {i + 1}.
           </span>
           <div className="min-w-0 flex-1">
+            {target && s[target] && (
+              <p lang={target} className="wrap-text font-dict text-lg font-semibold text-violet-700 dark:text-violet-300">
+                {s[target]}
+              </p>
+            )}
             <span className="text-zinc-800 dark:text-zinc-100">{s.zh ?? s.fr ?? "—"}</span>
-            {s.en && <span className="ml-2 text-sm text-zinc-400 dark:text-zinc-500">{s.en}</span>}
+            {!target && s.en && <span className="ml-2 text-sm text-zinc-400 dark:text-zinc-500">{s.en}</span>}
           </div>
         </li>
       ))}
@@ -225,6 +232,8 @@ export default function EntryCard({ entry, autoExamples = true }: { entry: Entry
   const chips = tags.filter((t) => TAG_LABELS[t] ?? t.length <= 6);
   const rule = entry.rule ? RULE_LABELS[entry.rule] ?? entry.rule : null;
   const [favId, setFavId] = useState<number | null>(null);
+  const target = translationFor(entry.lang, entry.headword);
+  const spoken = target && entry.senses?.[0]?.[target];
 
   const toggleFav = async () => {
     if (favId !== null) {
@@ -253,7 +262,7 @@ export default function EntryCard({ entry, autoExamples = true }: { entry: Entry
             {entry.reading && (
               <span className="text-sm font-medium text-zinc-500 dark:text-zinc-400">{entry.reading}</span>
             )}
-            <SpeakButton text={entry.headword} lang={entry.lang} />
+            <SpeakButton text={spoken || entry.headword} lang={entry.lang} />
           </div>
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
             <Ipa ipa={entry.ipa} />

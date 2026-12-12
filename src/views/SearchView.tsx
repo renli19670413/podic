@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { lookup, reverse } from "../api";
 import { addHistory } from "../history";
+import { missingTranslation, translationFor } from "../lib/aiComplete";
 import AiCompleteBar from "../components/AiCompleteBar";
 import EntryCard from "../components/EntryCard";
 import FallbackCard from "../components/FallbackCard";
@@ -61,10 +62,9 @@ export default function SearchView({ lang, onLangChange, focusSeq }: {
       setError("");
       try {
         // 路由：日语及新注册语言先走正向（假名/汉字/user_dict 表记都在正向路径里，
-        // 无包语言的 AI 补录词条只有正向能命中），空且含汉字再反查兜底；
-        // en/fr 保持旧行为：含汉字直接中文反查。
+        // 空且含汉字再反查兜底）。英法词典的汉字查询直接反查，包含 AI 词典。
         // exact（候选选定/历史点击）：只查该词，跳过前缀/模糊扩散
-        const hasKanji = /[一-鿿]/.test(q);
+        const hasKanji = /\p{Script=Han}/u.test(q);
         const forwardFirst = lang === "ja" || !["en", "fr"].includes(lang);
         let items: Entry[];
         if (exact) {
@@ -81,7 +81,8 @@ export default function SearchView({ lang, onLangChange, focusSeq }: {
         // 有结果的查询记入历史（词头 + 首条释义摘要）
         if (items.length > 0) {
           const first = items[0];
-          const gloss = (first.senses?.find((s) => s.zh)?.zh ?? "").slice(0, 40);
+          const target = translationFor(lang, first.headword);
+          const gloss = ((target && first.senses?.[0]?.[target]) || first.senses?.find(s => s.zh)?.zh || "").slice(0, 40);
           addHistory({ lang, q, headword: first.headword, gloss, ts: Date.now() });
         }
       } catch (e) {
@@ -133,6 +134,7 @@ export default function SearchView({ lang, onLangChange, focusSeq }: {
   const hasExact = results?.some((e) => e.matched_by === "exact" || e.matched_by === "reading" || e.matched_by === "user") ?? false;
   // 读音匹配组：日语假名查词的第一条 reading 结果前给分组标签（同音词都在这组）
   const firstReading = results?.findIndex((e) => e.matched_by === "reading") ?? -1;
+  const incomplete = results?.find(e => e.lang === lang && missingTranslation(e));
 
   return (
     <div className="mx-auto max-w-2xl px-4 py-5 sm:py-6">
@@ -198,8 +200,14 @@ export default function SearchView({ lang, onLangChange, focusSeq }: {
             onSaved={requery}
           />
         )}
-        {!loading && !error && results !== null && results.length > 0 && !hasExact && (
-          <AiCompleteBar query={query} lang={lang} onSaved={requery} />
+        {!loading && !error && results !== null && results.length > 0 && (!hasExact || incomplete) && (
+          <AiCompleteBar
+            key={lang + ":" + query}
+            query={incomplete?.headword ?? query}
+            lang={lang}
+            repair={incomplete && missingTranslation(incomplete)}
+            onSaved={requery}
+          />
         )}
         {results?.map((e, i) => (
           <div key={`${e.lang}-${e.entry_id}-${i}`} className="podic-enter" style={{ animationDelay: `${Math.min(i, 8) * 55}ms` }}>

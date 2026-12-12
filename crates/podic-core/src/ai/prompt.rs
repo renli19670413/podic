@@ -91,7 +91,14 @@ pub fn task_specs() -> Vec<TaskSpec> {
             task: "complete",
             label: "词条补全",
             system: "你是双语词典编纂者。只输出 JSON，不要围栏、不要多余文字。",
-            user: "查词典补全词条。词语：{text}\n所在句：{context}\n若是屈折形式，先还原原形。输出格式：\n{{\"headword\": \"原形\", \"reading\": \"读音或假名，无则空串\", \"pos\": [\"词性缩写如 n./v./adj.\"], \"senses\": [{{\"pos\": [\"n.\"], \"zh\": \"中文释义\"}}], \"note\": \"一句话用法提示，可空串\"}}\nsenses 最多 3 条，每条必须含非空 zh。专有名词按 pos=[\"n.\"] 给一条释义。",
+            user: r#"补全双语词典词条。查询词：{text}
+上下文：{context}
+lang 是所选词典语言，sentence 是所在句。结合语境给出 1 至 3 个常用义项，每项 zh 必须是非空的简体中文释义。专有名词用 n.，只给一个义项。
+普通外语查词：headword 为外语原形，屈折形式先还原，保留日语汉字和假名读音。格式：
+{"headword":"原形","reading":"读音或假名，无则空串","pos":["n."],"senses":[{"pos":["n."],"zh":"中文释义"}]}
+中文反查：若上下文含 translation，headword 保留中文查询原文。每个义项在 zh 之外必须给出对应译名，translation 为 en 时用 en 字段写英文，为 fr 时用 fr 字段写法文。用简短自然的词或短语，专名优先用通行译名，不要只写中文解释或只给拼音。
+中文反查英文示例：
+{"headword":"长城","reading":"","pos":["n."],"senses":[{"pos":["n."],"zh":"中国古代的军事防御工程。","en":"the Great Wall of China"}]}"#,
             max_tokens: 2000,
             temperature: 0.2,
         },
@@ -149,9 +156,19 @@ pub fn build_with(
     user_override: Option<&str>,
 ) -> Prompt {
     let spec = task_spec(task);
+    let mut user = apply_user(user_override.unwrap_or(spec.user), text, context);
+    // 旧版自定义模板只要求 zh。保留用户设置，按本次反查方向补上必需字段。
+    if task == "complete" && user_override.is_some() {
+        let target = context.and_then(|c| c.get("translation")).and_then(Value::as_str);
+        match target {
+            Some("en") => user.push_str("\n本次为中文反查英文。headword 保留中文原文，每个义项必须同时包含中文释义 zh 和非空英文译名 en，专名优先用通行译名。"),
+            Some("fr") => user.push_str("\n本次为中文反查法文。headword 保留中文原文，每个义项必须同时包含中文释义 zh 和非空法文译名 fr，专名优先用通行译名。"),
+            _ => {}
+        }
+    }
     Prompt {
         system: system_override.unwrap_or(spec.system).to_string(),
-        user: apply_user(user_override.unwrap_or(spec.user), text, context),
+        user,
         max_tokens: spec.max_tokens,
         temperature: spec.temperature,
     }
@@ -161,6 +178,20 @@ pub fn build_with(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn 中文补全要求译名且兼容自定义模板() {
+        let ctx = json!({"lang":"en","translation":"en","sentence":""});
+        let p = build("complete", "圆明园", Some(&ctx));
+        assert!(p.user.contains("圆明园") && p.user.contains(r#""translation":"en""#));
+        let example: Value = serde_json::from_str(p.user.lines().last().unwrap()).unwrap();
+        assert!(example["senses"][0]["en"].is_string());
+        let old = Some("请为{text}生成中文释义");
+        let p = build_with("complete", "圆明园", Some(&ctx), None, old);
+        assert!(p.user.starts_with("请为圆明园生成中文释义") && p.user.contains("英文译名 en"));
+        let p = build_with("complete", "東京", Some(&json!({"lang":"ja"})), None, old);
+        assert_eq!(p.user, "请为東京生成中文释义");
+    }
 
     /// 模板占位符替换正确，{context} 缺省留空
     #[test]

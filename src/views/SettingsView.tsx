@@ -556,10 +556,10 @@ function UserDictPage({ onBack }: { onBack: () => void }) {
     return () => window.clearTimeout(t);
   }, [q]);
 
-  const firstZh = (e: UserDictEntry) => {
+  const summary = (e: UserDictEntry) => {
     try {
-      const arr = JSON.parse(e.senses) as { zh?: string }[];
-      return arr.map((x) => x.zh).filter(Boolean).join("；");
+      const arr = JSON.parse(e.senses) as { zh?: string; en?: string; fr?: string }[];
+      return arr.map(x => [e.lang === "fr" ? x.fr : x.en, x.zh].filter(Boolean).join(" · ")).join("；");
     } catch {
       return "";
     }
@@ -569,7 +569,7 @@ function UserDictPage({ onBack }: { onBack: () => void }) {
     <div className="mx-auto max-w-2xl p-4">
       <SubHeader title="AI 词典" onBack={onBack} />
       <p className="mt-1 text-xs text-zinc-400">
-        阅读时遇到词典缺词，AI 自动补录到这里，之后查词/阅读直接命中
+        查词和阅读时由 AI 补全的词条保存在这里，可按原词或译名搜索。
       </p>
 
       <input
@@ -610,7 +610,7 @@ function UserDictPage({ onBack }: { onBack: () => void }) {
                   ))}
                   <span className="ml-2 rounded bg-zinc-100 px-1 py-0.5 text-xs text-zinc-400 dark:bg-zinc-800">{e.lang}</span>
                 </p>
-                <p className="mt-0.5 truncate text-xs text-zinc-400">{firstZh(e)}</p>
+                <p className="mt-0.5 truncate text-xs text-zinc-500 dark:text-zinc-400">{summary(e)}</p>
               </div>
               <button
                 onClick={() => setConfirmDel(e)}

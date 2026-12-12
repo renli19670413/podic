@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { useSettings } from "../SettingsContext";
-import { completeAndSave, wordish } from "../lib/aiComplete";
+import { completeAndSave, isFailedWord, wordish } from "../lib/aiComplete";
 import ModelPicker from "./ModelPicker";
 
 /// 模糊结果上方的 AI 补全入口：查询无精确词条（结果里没有 matched_by=exact/user，
@@ -10,10 +10,13 @@ import ModelPicker from "./ModelPicker";
 export default function AiCompleteBar({
   query,
   lang,
+  repair,
   onSaved,
 }: {
   query: string;
   lang: string;
+  /** 已有的中文 AI 词条缺少译名，只允许手动更新。 */
+  repair?: "en" | "fr";
   /** 入库成功后通知父级重查（AI 词条替换掉本条的入口语境） */
   onSaved: () => void;
 }) {
@@ -26,8 +29,8 @@ export default function AiCompleteBar({
   const q = query.trim();
   qRef.current = q;
 
-  // 未配 Provider / 词形不适用（英/法的中文反查等）：不显示入口
-  if (!aiChoice.providerId || !wordish(q, lang)) return null;
+  if (!aiChoice.providerId || (!repair && !wordish(q, lang))) return null;
+  const label = repair === "en" ? "英文" : "法文";
 
   const run = (fresh: boolean) => {
     const key = `${lang}:${q}`;
@@ -42,7 +45,7 @@ export default function AiCompleteBar({
       context: { lang, sentence: "" }, // 缓存键参与字段：保持确定性最小（与 FallbackCard 一致）
       providerId: aiChoice.providerId,
       model: aiChoice.model,
-      fresh, // 首次点击吃缓存；解析失败的重试 fresh 绕开坏缓存
+      fresh: Boolean(repair) || fresh || isFailedWord(lang, q),
     })
       .then((r) => {
         if (inflightKey.current === key) inflightKey.current = "";
@@ -66,12 +69,12 @@ export default function AiCompleteBar({
     <div className="rounded-xl border border-dashed border-violet-300 bg-violet-50/40 px-4 py-2.5 dark:border-violet-800 dark:bg-violet-950/20">
       {phase === "running" ? (
         <p className="text-sm text-violet-500 dark:text-violet-400">
-          词典里没有「{q}」的精确词条，AI 补全中…
+          正在为「{q}」补全{repair ? label + "译名" : "词条"}…
         </p>
       ) : (
         <div className="action-row">
           <p className="wrap-text text-sm text-zinc-500 dark:text-zinc-400">
-            词典里没有「{q}」的精确词条，以下是近似结果
+            {repair ? "「" + q + "」缺少" + label + "译名" : "词典里没有「" + q + "」的精确词条，以下是近似结果"}
           </p>
           {phase === "failed" && (
             <p className="wrap-text text-sm text-red-500 dark:text-red-400">{errMsg || "AI 补全失败"}</p>
@@ -80,7 +83,7 @@ export default function AiCompleteBar({
             onClick={() => run(phase === "failed")}
             className="rounded-lg bg-violet-600 px-3 py-1.5 text-xs text-white hover:bg-violet-700 dark:bg-violet-500 dark:hover:bg-violet-400"
           >
-            {phase === "failed" ? "重试" : "AI 补全"}
+            {phase === "failed" ? "重试" : repair ? "补全" + label : "AI 补全"}
           </button>
           <ModelPicker
             providerId={aiChoice.providerId}

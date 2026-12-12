@@ -246,12 +246,9 @@ pub fn lookup(
                 );
                 Ok(conn.query_row(&sql, rusqlite::params![ud_norm, cand], |r| r.get::<_, i64>(0))? == 1)
             };
-            for src in [
-                crate::store::user_dict_by_norm(conn, lang, cand)?,
-                crate::store::user_dict_by_form(conn, lang, cand)?,
-            ]
-            .into_iter()
-            .flatten()
+            for src in crate::store::user_dict_by_norm(conn, lang, cand)?
+                .into_iter()
+                .chain(crate::store::user_dict_by_form(conn, lang, cand)?)
             {
                 let key = (lang.clone(), -src.id);
                 if !idx_of.contains_key(&key) && !pack_covers(&src.norm)? {
@@ -417,7 +414,7 @@ pub fn suggest(
             }
         }
         // 用户词典并入联想（表小，UNIQUE(lang,norm) 索引范围扫描；无包语言唯一来源）
-        let sql = "SELECT headword, reading, COALESCE(json_extract(senses, '$[0].zh'), json_extract(senses, '$[0].fr')) FROM user_dict WHERE lang = ?1 AND norm >= ?2 AND norm < ?3 LIMIT 5";
+        let sql = "SELECT headword, reading, COALESCE(json_extract(senses, '$[0].' || lang), json_extract(senses, '$[0].zh')) FROM user_dict WHERE lang = ?1 AND norm >= ?2 AND norm < ?3 LIMIT 5";
         if let Ok(mut stmt) = conn.prepare(sql) {
             if let Ok(rows) = stmt.query_map(rusqlite::params![lang, lower, upper], |r| {
                 Ok(SuggestItem { lang: lang.to_string(), headword: r.get(0)?, reading: r.get(1)?, gloss: r.get(2)? })
@@ -429,7 +426,7 @@ pub fn suggest(
     Ok(out)
 }
 
-/// 中文反查：zh_index 精确 + FTS zh_text 模糊（纯包索引，无包语言无结果）
+/// 中文反查：用户词头和别名精确匹配，再查包内 zh_index 和 FTS。
 pub fn reverse(
     conn: &Connection,
     installed: &[String],
@@ -446,8 +443,16 @@ pub fn reverse(
     let mut idx_of: std::collections::HashMap<(String, i64), usize> = std::collections::HashMap::new();
     for lang in langs {
         check_lang(lang)?;
+        // 补录时中文可能是词头，也可能是旧版写入的查询别名。两种都先精确查用户词典。
+        let norm = crate::norm::norm(q, lang);
+        if let Some(ud) = crate::store::user_dict_by_norm(conn, lang, &norm)? {
+            push_best(&mut out, &mut idx_of, user_entry(&ud));
+        }
+        for ud in crate::store::user_dict_by_form(conn, lang, &norm)? {
+            push_best(&mut out, &mut idx_of, user_entry(&ud));
+        }
         if !installed.iter().any(|l| l == lang) {
-            continue; // 无包语言没有反查索引
+            continue;
         }
         let t = crate::norm::zh_term_norm(q);
         let sql = format!(
@@ -475,9 +480,8 @@ pub fn reverse(
         }
     }
     out.sort_by(|a, b| {
-        let pa = if a.matched_by == "zh" { 0 } else { 1 };
-        let pb = if b.matched_by == "zh" { 0 } else { 1 };
-        pa.cmp(&pb).then(b.freq.partial_cmp(&a.freq).unwrap_or(std::cmp::Ordering::Equal))
+        match_level(&a.matched_by).cmp(&match_level(&b.matched_by))
+            .then(b.freq.partial_cmp(&a.freq).unwrap_or(std::cmp::Ordering::Equal))
     });
     out.truncate(limit);
     Ok(out)
@@ -535,6 +539,44 @@ mod tests {
     fn upsert_ud(conn: &Connection, headword: &str, senses: &str, alt_norm: Option<&str>) {
         crate::store::user_dict_upsert(conn, "en", headword, None, None, senses, "ai", None, alt_norm, None)
             .unwrap();
+    }
+
+    #[test]
+    fn 中文反查优先显示补录词条并保留包内结果() {
+        let conn = fixture();
+        conn.execute_batch("CREATE TABLE en.zh_index(term_norm TEXT, entry_id INTEGER);
+            INSERT INTO en.zh_index VALUES ('圆明园', 1);").unwrap();
+        insert_entry(&conn, "garden", "garden", 99.0);
+        let en = vec!["en".to_string()];
+        upsert_ud(&conn, "圆明园", r#"[{"zh":"清代皇家园林"}]"#, None);
+        let old = reverse(&conn, &en, &en, "圆明园", 10).unwrap();
+        assert_eq!(old[0].headword, "圆明园");
+        assert_eq!(old[1].headword, "garden");
+        upsert_ud(&conn, "圆明园", r#"[{"zh":"清代皇家园林","en":"Old Summer Palace"}]"#, None);
+        let updated = reverse(&conn, &en, &en, "圆明园", 1).unwrap();
+        assert_eq!(updated[0].entry_id, old[0].entry_id);
+        assert_eq!(updated[0].senses.as_ref().unwrap()[0]["en"], "Old Summer Palace");
+        assert_eq!(suggest(&conn, &en, &en, "圆明", 5).unwrap()[0].gloss.as_deref(), Some("Old Summer Palace"));
+        for q in ["圆明园", "OLD summer Palace"] {
+            let hit = lookup(&conn, &en, &en, q, 10, true).unwrap();
+            assert_eq!(hit[0].entry_id, old[0].entry_id);
+        }
+    }
+
+    #[test]
+    fn 无包反查兼容旧别名且更新译名不留旧索引() {
+        let conn = fixture();
+        let en = vec!["en".to_string()];
+        upsert_ud(&conn, "Old Summer Palace", r#"[{"zh":"圆明园"}]"#, Some("圆明园"));
+        assert_eq!(reverse(&conn, &[], &en, "圆明园", 10).unwrap()[0].headword, "Old Summer Palace");
+        upsert_ud(&conn, "花园", r#"[{"zh":"园地","en":"garden"}]"#, None);
+        upsert_ud(&conn, "花园", r#"[{"zh":"庭院","en":"yard"}]"#, None);
+        assert!(lookup(&conn, &[], &en, "garden", 5, true).unwrap().is_empty());
+        let hit = lookup(&conn, &[], &en, "yard", 5, true).unwrap();
+        assert_eq!(hit[0].headword, "花园");
+        assert!(reverse(&conn, &[], &["fr".into()], "花园", 5).unwrap().is_empty());
+        crate::store::delete_user_dict(&conn, -hit[0].entry_id).unwrap();
+        assert!(lookup(&conn, &[], &en, "yard", 5, true).unwrap().is_empty());
     }
 
     #[test]

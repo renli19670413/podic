@@ -329,9 +329,19 @@ pub async fn save_user_dict(
 ) -> ApiResult<Json<Value>> {
     // schema 校验：senses 必须是 [{pos:[...], zh:"..."}]，防 AI 坏输出污染 EntryCard 渲染
     let arr = req.senses.as_array().ok_or_else(|| bad("senses 必须是数组"))?;
+    if arr.is_empty() {
+        return Err(bad("词条至少需要一条释义"));
+    }
+    let bilingual = req.source.as_deref().unwrap_or("ai") == "ai"
+        && store::needs_translation(&req.lang, &req.headword);
     for s in arr {
         if !s.get("zh").and_then(|z| z.as_str()).is_some_and(|z| !z.trim().is_empty()) {
             return Err(bad("senses 每项必须含非空 zh 字段"));
+        }
+        if bilingual && !s.get(&req.lang).and_then(Value::as_str).is_some_and(|t| {
+            t.chars().any(|c| c.is_ascii_alphabetic() || matches!(c, 'À'..='Ö' | 'Ø'..='ö' | 'ø'..='ÿ' | 'œ' | 'Œ'))
+        }) {
+            return Err(bad("每条中文释义都需要对应的外语译名"));
         }
     }
     let senses_str = serde_json::to_string(&arr).map_err(|_| bad("senses 序列化失败"))?;
@@ -423,6 +433,27 @@ pub async fn set_word_status(
 #[cfg(test)]
 mod tests {
     use super::normalize_alt_norm;
+
+    #[tokio::test]
+    async fn 拒绝缺译名的更新并保留已保存的双语词条() {
+        use axum::extract::State;
+        use axum::Json;
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("podic-translation-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let state = crate::init_state(&dir).unwrap();
+        let save = |senses| super::save_user_dict(State(state.clone()), Json(serde_json::from_value(json!({
+            "lang":"en", "headword":"圆明园", "senses":senses, "source":"ai"
+        })).unwrap()));
+        assert!(save(json!([{"zh":"清代皇家园林","en":"Old Summer Palace"}])).await.is_ok());
+        assert!(save(json!([{"zh":"只有中文"}])).await.is_err());
+        assert!(save(json!([{"zh":"错误","en":"圆明园"}])).await.is_err());
+        assert!(save(json!([])).await.is_err());
+        let entry = super::store::user_dict_by_norm(&super::lock(&state).conn, "en", "圆明园").unwrap().unwrap();
+        assert!(entry.senses.contains("Old Summer Palace"));
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn alt_norm_归一化() {

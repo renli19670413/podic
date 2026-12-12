@@ -472,6 +472,25 @@ fn row_to_ud(r: &rusqlite::Row) -> rusqlite::Result<UserDictEntry> {
     })
 }
 
+/// 中文词头的译名也能正向查词。普通外语词条中的英文释义不作为别名。
+pub fn needs_translation(lang: &str, headword: &str) -> bool {
+    matches!(lang, "en" | "fr") && headword.chars().any(|c| {
+        matches!(c as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x323af)
+    })
+}
+
+fn translations(lang: &str, headword: &str, senses: &str) -> Vec<String> {
+    if !needs_translation(lang, headword) {
+        return Vec::new();
+    }
+    serde_json::from_str::<Vec<serde_json::Value>>(senses).unwrap_or_default()
+        .iter()
+        .filter_map(|s| s.get(lang)?.as_str())
+        .map(|s| crate::norm::norm(s, lang))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 /// 幂等 upsert：UNIQUE(lang, norm) 冲突时更新释义。
 /// alt_norm = 点词时的 surface norm（与 headword norm 不同时写入 form 镜像，覆盖屈折形）。
 /// 返回 (id, created)。
@@ -488,15 +507,10 @@ pub fn user_dict_upsert(
     cache_key: Option<&str>,
 ) -> Result<(i64, bool)> {
     let norm = crate::norm::norm(headword, lang);
-    let existing: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM user_dict WHERE lang = ?1 AND norm = ?2",
-            [lang, &norm],
-            |r| r.get(0),
-        )
-        .ok();
+    let tx = conn.unchecked_transaction()?;
+    let existing = user_dict_by_norm(&tx, lang, &norm)?;
     let created = existing.is_none();
-    conn.execute(
+    tx.execute(
         "INSERT INTO user_dict(lang, norm, headword, reading, pos, senses, source, model, cache_key)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(lang, norm) DO UPDATE SET
@@ -506,17 +520,26 @@ pub fn user_dict_upsert(
         rusqlite::params![lang, norm, headword, reading, pos, senses, source, model, cache_key],
     )?;
     let id = match existing {
-        Some(id) => id,
-        None => conn.last_insert_rowid(),
+        Some(old) => {
+            // 修订时只移除旧译名，保留其他查询词形。
+            for alias in translations(lang, &old.headword, &old.senses) {
+                tx.execute("DELETE FROM user_dict_form WHERE ud_id = ?1 AND form_norm = ?2",
+                    rusqlite::params![old.id, alias])?;
+            }
+            old.id
+        }
+        None => tx.last_insert_rowid(),
     };
-    if let Some(alt) = alt_norm {
+    let aliases = translations(lang, headword, senses);
+    for alt in alt_norm.into_iter().chain(aliases.iter().map(String::as_str)) {
         if !alt.is_empty() && alt != norm {
-            conn.execute(
+            tx.execute(
                 "INSERT OR IGNORE INTO user_dict_form(form_norm, ud_id) VALUES (?1, ?2)",
-                [alt, &id.to_string()],
+                rusqlite::params![alt, id],
             )?;
         }
     }
+    tx.commit()?;
     Ok((id, created))
 }
 
@@ -528,15 +551,15 @@ pub fn user_dict_by_norm(conn: &Connection, lang: &str, norm: &str) -> Result<Op
     Ok(rows.next().transpose()?)
 }
 
-/// 屈折镜像命中：surface 的 norm 在 form 表里能到原形词条
-pub fn user_dict_by_form(conn: &Connection, lang: &str, form_norm: &str) -> Result<Option<UserDictEntry>> {
+/// 同一词形或译名可对应多个词头。
+pub fn user_dict_by_form(conn: &Connection, lang: &str, form_norm: &str) -> Result<Vec<UserDictEntry>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {UD_COLS} FROM user_dict ud
          JOIN user_dict_form f ON f.ud_id = ud.id
          WHERE ud.lang = ?1 AND f.form_norm = ?2"
     ))?;
-    let mut rows = stmt.query_map([lang, form_norm], row_to_ud)?;
-    Ok(rows.next().transpose()?)
+    let rows = stmt.query_map([lang, form_norm], row_to_ud)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
 }
 
 pub fn list_user_dict(conn: &Connection, lang: Option<&str>, q: &str) -> Result<Vec<UserDictEntry>> {
@@ -546,7 +569,8 @@ pub fn list_user_dict(conn: &Connection, lang: Option<&str>, q: &str) -> Result<
     } else {
         format!(
             "SELECT {UD_COLS} FROM user_dict
-             WHERE (?1 IS NULL OR lang = ?1) AND (headword LIKE '%' || ?2 || '%' OR norm LIKE '%' || ?2 || '%')
+             WHERE (?1 IS NULL OR lang = ?1) AND (headword LIKE '%' || ?2 || '%' OR norm LIKE '%' || ?2 || '%'
+               OR EXISTS (SELECT 1 FROM user_dict_form f WHERE f.ud_id = user_dict.id AND f.form_norm LIKE '%' || ?2 || '%'))
              ORDER BY id DESC"
         )
     })?;
